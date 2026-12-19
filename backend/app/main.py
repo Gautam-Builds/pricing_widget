@@ -19,6 +19,8 @@ from backend.app.schemas import (
     CategoryDeleteOut,
     CategoryMutationOut,
     CategoryUpdateRequest,
+    ChangePasswordRequest,
+    ChangePasswordResponse,
     ChangesResponseOut,
     HealthOut,
     HistoryResponseOut,
@@ -31,6 +33,7 @@ from backend.app.schemas import (
     RefreshRequest,
     SessionOut,
     TokenResponse,
+    UpdateProfileRequest,
     UserOut,
 )
 from backend.app.security import LoginRateLimiter
@@ -79,6 +82,17 @@ def create_app(
     ) -> AuthenticatedUser:
         if credentials is None or credentials.scheme.lower() != "bearer":
             raise UnauthorizedError("Missing bearer token.")
+        return service.verify_access_token(credentials.credentials)
+
+    def get_optional_auth(
+        credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
+    ) -> AuthenticatedUser | None:
+        if credentials is None:
+            return None
+        if credentials.scheme.lower() != "bearer":
+            raise UnauthorizedError("Invalid authorization scheme.")
+        # Invalid/expired bearer tokens still return 401 so editor clients refresh
+        # or drop back to anonymous viewing instead of degrading silently.
         return service.verify_access_token(credentials.credentials)
 
     def require_admin(auth: AuthenticatedUser = Depends(get_current_auth)) -> AuthenticatedUser:
@@ -130,6 +144,29 @@ def create_app(
     def me(auth: AuthenticatedUser = Depends(get_current_auth)) -> UserOut:
         return auth.user
 
+    @app.patch("/api/auth/me", response_model=UserOut)
+    def update_me(
+        req: UpdateProfileRequest,
+        auth: AuthenticatedUser = Depends(get_current_auth),
+    ) -> UserOut:
+        return service.update_profile(auth.user.id, req.display_name)
+
+    @app.post("/api/auth/change-password", response_model=ChangePasswordResponse)
+    async def change_password(
+        req: ChangePasswordRequest,
+        auth: AuthenticatedUser = Depends(get_current_auth),
+    ) -> ChangePasswordResponse:
+        revoked_ids = await run_in_threadpool(
+            service.change_password,
+            auth.user.id,
+            auth.session_id,
+            req.current_password,
+            req.new_password,
+        )
+        for sid in revoked_ids:
+            await ws_hub.disconnect_session(sid)
+        return ChangePasswordResponse(revoked_other_sessions=len(revoked_ids))
+
     @app.get("/api/admin/sessions", response_model=list[SessionOut])
     def list_sessions(_admin: AuthenticatedUser = Depends(require_admin)) -> list[SessionOut]:
         return service.list_sessions()
@@ -144,15 +181,19 @@ def create_app(
         return revoked
 
     @app.get("/api/catalog", response_model=CatalogSnapshotOut)
-    def get_catalog(auth: AuthenticatedUser = Depends(get_current_auth)) -> CatalogSnapshotOut:
-        return service.get_catalog(auth.user.role)
+    def get_catalog(
+        auth: AuthenticatedUser | None = Depends(get_optional_auth),
+    ) -> CatalogSnapshotOut:
+        role = auth.user.role if auth is not None else "viewer"
+        return service.get_catalog(role)
 
     @app.get("/api/changes", response_model=ChangesResponseOut)
     def get_changes(
         since: int = Query(default=0, ge=0),
-        auth: AuthenticatedUser = Depends(get_current_auth),
+        auth: AuthenticatedUser | None = Depends(get_optional_auth),
     ) -> ChangesResponseOut:
-        return service.get_changes(since=since, role=auth.user.role)
+        role = auth.user.role if auth is not None else "viewer"
+        return service.get_changes(since=since, role=role)
 
     @app.post("/api/categories", response_model=CategoryMutationOut, status_code=201)
     async def create_category(
@@ -270,40 +311,56 @@ def create_app(
             token = auth_header[7:].strip()
 
         await websocket.accept()
-        if not token:
+        session_id: str | None = None
+        user_id: int | None = None
+        role = "viewer"
+
+        if token is None:
             try:
                 first_msg = await asyncio.wait_for(websocket.receive_json(), timeout=5.0)
             except (TimeoutError, ValueError, WebSocketDisconnect, RuntimeError):
-                await websocket.close(code=4401, reason="Authentication required")
+                await websocket.close(code=4401, reason="Authentication or subscribe required")
                 return
-            if not isinstance(first_msg, dict) or first_msg.get("type") != "auth":
-                await websocket.close(code=4401, reason="Authentication required")
+            if not isinstance(first_msg, dict):
+                await websocket.close(code=1003, reason="Invalid handshake message")
                 return
-            raw_tok = first_msg.get("token")
-            token = raw_tok.strip() if isinstance(raw_tok, str) else None
 
-        if not token:
-            await websocket.close(code=4401, reason="Authentication required")
-            return
+            msg_type = first_msg.get("type")
+            if msg_type == "subscribe":
+                pass  # Anonymous read-only viewer
+            elif msg_type == "auth":
+                raw_tok = first_msg.get("token")
+                token = raw_tok.strip() if isinstance(raw_tok, str) else ""
+            else:
+                await websocket.close(code=1003, reason="Expected 'subscribe' or 'auth' message")
+                return
 
-        try:
-            auth = await run_in_threadpool(service.verify_access_token, token)
-        except UnauthorizedError:
-            await websocket.close(code=4401, reason="Invalid or revoked session")
-            return
+        if token is not None:
+            if not token:
+                await websocket.close(code=4401, reason="Invalid or revoked session")
+                return
+            try:
+                auth = await run_in_threadpool(service.verify_access_token, token)
+            except UnauthorizedError:
+                await websocket.close(code=4401, reason="Invalid or revoked session")
+                return
+            session_id = auth.session_id
+            user_id = auth.user.id
+            role = auth.user.role
 
         client = WebSocketClient(
             websocket=websocket,
-            session_id=auth.session_id,
-            user_id=auth.user.id,
-            role=auth.user.role,
+            session_id=session_id,
+            user_id=user_id,
+            role=role,
         )
         await ws_hub.register(client)
         try:
-            snapshot = await run_in_threadpool(service.get_changes, since=0, role=auth.user.role)
+            snapshot = await run_in_threadpool(service.get_changes, since=0, role=role)
             await websocket.send_json(
                 {
                     "type": "connected",
+                    "mode": "admin" if role == "admin" else "viewer",
                     "revision": snapshot.current_revision,
                     "last_price_update": snapshot.last_price_update,
                     "server_time": snapshot.server_time,
@@ -336,10 +393,9 @@ def create_app(
             except (WebSocketDisconnect, RuntimeError, OSError) as exc:
                 logger.debug(
                     "WebSocket close after invalid JSON failed (session=%s): %s",
-                    auth.session_id,
+                    client.session_id or "anonymous",
                     exc,
                 )
         finally:
             await ws_hub.unregister(client)
-
     return app

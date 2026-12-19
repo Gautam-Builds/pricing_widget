@@ -6,9 +6,38 @@ from starlette.websockets import WebSocketDisconnect
 from tests.conftest import ApiEnv
 
 
-def test_websocket_rejects_unauthenticated_connection(api_env: ApiEnv) -> None:
+def test_websocket_allows_anonymous_subscribe_and_blocks_writes(api_env: ApiEnv) -> None:
+    admin_hdr = api_env.auth_header("admin")
+    catalog = api_env.client.get("/api/catalog", headers=admin_hdr).json()
+    copper = next(i for i in catalog["categories"][0]["items"] if i["name"] == "Copper Flat")
+
     with api_env.client.websocket_connect("/ws") as ws:
-        ws.send_json({"type": "not-auth"})
+        ws.send_json({"type": "subscribe"})
+        welcome = ws.receive_json()
+        assert welcome["type"] == "connected"
+        assert welcome["mode"] == "viewer"
+        assert welcome["revision"] == catalog["revision"]
+
+        ws.send_json({"type": "update_price", "item_id": copper["id"], "price": "1.00"})
+        reply = ws.receive_json()
+        assert reply["type"] == "error"
+        assert reply["code"] == "read_only_channel"
+
+        upd = api_env.client.patch(
+            f"/api/items/{copper['id']}/price",
+            headers=admin_hdr,
+            json={"price": "872.00", "expected_version": copper["version"]},
+        )
+        assert upd.status_code == 200
+        event_msg = ws.receive_json()
+        assert event_msg["type"] == "event"
+        assert event_msg["event"]["payload"]["current_price_formatted"] == "₹872.00"
+        assert "previous_price_paise" not in event_msg["event"]["payload"]
+
+
+def test_websocket_rejects_invalid_auth_token_with_4401(api_env: ApiEnv) -> None:
+    with api_env.client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "auth", "token": "invalid-jwt-token"})
         with pytest.raises(WebSocketDisconnect) as exc_info:
             ws.receive_json()
         assert exc_info.value.code == 4401

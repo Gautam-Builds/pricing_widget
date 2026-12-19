@@ -106,6 +106,13 @@ class SyncBridge(QObject):
         if self._loop is not None and self._controller is not None:
             self._loop.call_soon_threadsafe(self._controller.trigger_sync)
 
+    def reconnect(self, *, refresh_snapshot: bool = False) -> None:
+        if self._loop is not None and self._controller is not None:
+            controller = self._controller
+            self._loop.call_soon_threadsafe(
+                lambda: controller.reconnect(refresh_snapshot=refresh_snapshot)
+            )
+
     def enqueue_price_update(
         self,
         *,

@@ -343,6 +343,8 @@ class PricingWidgetWindow(QWidget):
     delete_item_requested = Signal(int, int, int, str)
     history_requested = Signal()
     review_outbox_requested = Signal()
+    edit_login_requested = Signal()
+    lock_editing_requested = Signal()
 
     def __init__(
         self,
@@ -351,6 +353,7 @@ class PricingWidgetWindow(QWidget):
         role: UserRole = "viewer",
         confirmer: Callable[[QWidget | None, str, str], bool] | None = None,
         parent: QWidget | None = None,
+        editor_name: str | None = None,
     ) -> None:
         super().__init__(parent)
         self._settings_store = settings_store
@@ -368,6 +371,7 @@ class PricingWidgetWindow(QWidget):
         self.hide_to_tray_enabled = True
         self.item_rows: list[ItemRowWidget] = []
         self._price_editors: list[PriceLineEdit] = []
+        self._editor_name = editor_name if role == "admin" else None
 
         self.setWindowTitle("Daily Rates")
         self.setMinimumSize(280, 260)
@@ -392,8 +396,9 @@ class PricingWidgetWindow(QWidget):
     def is_admin(self) -> bool:
         return self._role == "admin"
 
-    def set_role(self, role: UserRole) -> None:
+    def set_role(self, role: UserRole, editor_name: str | None = None) -> None:
         self._role = role
+        self._editor_name = editor_name if role == "admin" else None
         if role != "admin":
             self._edit_mode = False
         self._update_role_controls()
@@ -441,6 +446,11 @@ class PricingWidgetWindow(QWidget):
         self.edit_toggle_btn.setToolTip("Toggle Admin Edit Mode")
         self.edit_toggle_btn.toggled.connect(self.set_edit_mode)
 
+        self.unlock_edit_btn = QPushButton("🔒")
+        self.unlock_edit_btn.setObjectName("HeaderBtn")
+        self.unlock_edit_btn.setToolTip("Sign in to edit prices")
+        self.unlock_edit_btn.clicked.connect(self.edit_login_requested.emit)
+
         self.history_header_btn = QPushButton("◷")
         self.history_header_btn.setObjectName("HeaderBtn")
         self.history_header_btn.setToolTip("View price change history")
@@ -466,6 +476,7 @@ class PricingWidgetWindow(QWidget):
         header_layout.addWidget(self.title_label)
         header_layout.addStretch(1)
         header_layout.addWidget(self.status_pill)
+        header_layout.addWidget(self.unlock_edit_btn)
         header_layout.addWidget(self.edit_toggle_btn)
         header_layout.addWidget(self.history_header_btn)
         header_layout.addWidget(self.pin_btn)
@@ -534,8 +545,22 @@ class PricingWidgetWindow(QWidget):
         # Admin bottom toolbar (shown only when edit_mode is active)
         self.admin_footer_bar = QFrame()
         self.admin_footer_bar.setObjectName("AdminFooterBar")
-        admin_bar_layout = QHBoxLayout(self.admin_footer_bar)
-        admin_bar_layout.setContentsMargins(10, 6, 10, 6)
+        admin_bar_outer = QVBoxLayout(self.admin_footer_bar)
+        admin_bar_outer.setContentsMargins(10, 5, 10, 6)
+        admin_bar_outer.setSpacing(4)
+
+        editor_row = QHBoxLayout()
+        self.editor_label = QLabel("Editor mode")
+        self.editor_label.setObjectName("FooterText")
+        self.lock_btn = QPushButton("Lock")
+        self.lock_btn.setObjectName("MiniIconBtn")
+        self.lock_btn.setToolTip("Lock editing and return to view-only mode")
+        self.lock_btn.clicked.connect(self.lock_editing_requested.emit)
+        editor_row.addWidget(self.editor_label, 1)
+        editor_row.addWidget(self.lock_btn, 0)
+        admin_bar_outer.addLayout(editor_row)
+
+        admin_bar_layout = QHBoxLayout()
         admin_bar_layout.setSpacing(6)
         self.add_category_btn = QPushButton("+ Main Heading")
         self.add_category_btn.setObjectName("SmallActionBtn")
@@ -546,6 +571,8 @@ class PricingWidgetWindow(QWidget):
         admin_bar_layout.addWidget(self.add_category_btn)
         admin_bar_layout.addStretch(1)
         admin_bar_layout.addWidget(self.history_footer_btn)
+        admin_bar_outer.addLayout(admin_bar_layout)
+
         self.admin_footer_bar.setVisible(False)
         card_layout.addWidget(self.admin_footer_bar)
 
@@ -569,9 +596,14 @@ class PricingWidgetWindow(QWidget):
         card_layout.addWidget(self.footer_bar)
 
     def _update_role_controls(self) -> None:
+        self.unlock_edit_btn.setVisible(not self.is_admin)
         self.edit_toggle_btn.setVisible(self.is_admin)
         self.history_header_btn.setVisible(self.is_admin)
         self.admin_footer_bar.setVisible(self.is_admin and self._edit_mode)
+        if self._editor_name:
+            self.editor_label.setText(f"Editing as {self._editor_name}")
+        else:
+            self.editor_label.setText("Editor mode")
         self._refresh_outbox_banner()
 
     def current_settings(self) -> WidgetSettings:

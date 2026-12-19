@@ -19,6 +19,8 @@ class SystemTrayController(QObject):
     always_on_top_toggled = Signal(bool)
     auto_start_toggled = Signal(bool)
     theme_selected = Signal(str)
+    sign_in_requested = Signal()
+    account_requested = Signal()
     sign_out_requested = Signal()
     quit_requested = Signal()
 
@@ -73,14 +75,23 @@ class SystemTrayController(QObject):
 
         menu.addSeparator()
 
-        sign_out_action = QAction("Sign Out", menu)
-        sign_out_action.triggered.connect(self.sign_out_requested.emit)
-        menu.addAction(sign_out_action)
+        self.sign_in_action = QAction("Sign In to Edit…", menu)
+        self.sign_in_action.triggered.connect(self.sign_in_requested.emit)
+        menu.addAction(self.sign_in_action)
+
+        self.account_action = QAction("Account Settings…", menu)
+        self.account_action.triggered.connect(self.account_requested.emit)
+        menu.addAction(self.account_action)
+
+        self.sign_out_action = QAction("Lock Editing (Sign Out)", menu)
+        self.sign_out_action.triggered.connect(self.sign_out_requested.emit)
+        menu.addAction(self.sign_out_action)
 
         quit_action = QAction("Quit", menu)
         quit_action.triggered.connect(self.quit_requested.emit)
         menu.addAction(quit_action)
 
+        self.set_signed_in_editor(None)
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self._on_activated)
 
@@ -91,6 +102,14 @@ class SystemTrayController(QObject):
     def hide(self) -> None:
         if self.available:
             self.tray.hide()
+
+    def set_signed_in_editor(self, editor_name: str | None) -> None:
+        signed_in = bool(editor_name)
+        self.sign_in_action.setVisible(not signed_in)
+        self.account_action.setVisible(signed_in)
+        self.sign_out_action.setVisible(signed_in)
+        if editor_name:
+            self.sign_out_action.setText(f"Lock Editing ({editor_name})")
 
     def set_state(self, state: ConnectionState, detail: str) -> None:
         self.tray.setIcon(build_status_icon(state))

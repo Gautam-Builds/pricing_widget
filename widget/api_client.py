@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 from typing import Any
 
@@ -176,13 +177,18 @@ class PricingApiClient:
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
         forbidden_clears_session: bool = False,
+        allow_anonymous: bool = False,
     ) -> dict[str, Any]:
         session = self._token_store.load()
-        if session is None:
-            raise AuthRequiredError("Please sign in.")
+        if session is None and not allow_anonymous:
+            raise AuthRequiredError("Please sign in to edit prices.")
 
         for attempt in range(2):
-            headers = {"Authorization": f"Bearer {session.access_token}"}
+            headers = (
+                {"Authorization": f"Bearer {session.access_token}"}
+                if session is not None
+                else None
+            )
             try:
                 resp = await self._client.request(
                     method,
@@ -194,21 +200,22 @@ class PricingApiClient:
             except httpx.RequestError as exc:
                 raise NetworkError("Pricing server is temporarily unreachable.") from exc
 
-            if resp.status_code == 401 and attempt == 0:
+            if resp.status_code == 401 and session is not None and attempt == 0:
                 session = await self.refresh(failed_access_token=session.access_token)
                 continue
             if resp.status_code == 401:
-                self._token_store.clear()
+                if session is not None:
+                    self._token_store.clear()
                 raise AuthRequiredError(
-                    "Session expired or revoked. Please sign in again.",
+                    "Session expired or revoked. Editing has been locked.",
                     status_code=401,
                 )
             if resp.status_code == 403:
                 code, msg, _ = _extract_error_detail(resp)
-                if forbidden_clears_session:
+                if forbidden_clears_session and session is not None:
                     self._token_store.clear()
                     raise AuthRequiredError(
-                        "Session expired or revoked. Please sign in again.",
+                        "Session expired or revoked. Editing has been locked.",
                         status_code=403,
                     )
                 raise ApiError(msg, status_code=403, code=code)
@@ -220,13 +227,14 @@ class PricingApiClient:
                 raise ApiError(msg, status_code=resp.status_code, code=code)
             return resp.json()
 
-        raise AuthRequiredError("Session expired. Please sign in again.")
+        raise AuthRequiredError("Session expired. Editing has been locked.")
 
     async def fetch_catalog(self) -> dict[str, Any]:
         return await self._request_authorized_json(
             "GET",
             "/api/catalog",
             forbidden_clears_session=True,
+            allow_anonymous=True,
         )
 
     async def fetch_changes(self, since: int) -> dict[str, Any]:
@@ -235,6 +243,7 @@ class PricingApiClient:
             "/api/changes",
             params={"since": max(0, since)},
             forbidden_clears_session=True,
+            allow_anonymous=True,
         )
 
     async def create_category(
@@ -387,6 +396,33 @@ class PricingApiClient:
         if until:
             params["until"] = until
         return await self._request_authorized_json("GET", "/api/history", params=params)
+
+    async def update_display_name(self, display_name: str) -> StoredSession:
+        data = await self._request_authorized_json(
+            "PATCH",
+            "/api/auth/me",
+            json_body={"display_name": display_name},
+        )
+        latest = self._token_store.load()
+        if latest is None:
+            raise AuthRequiredError("Please sign in again.")
+        updated = dataclasses.replace(latest, display_name=str(data["display_name"]))
+        self._token_store.save(updated)
+        return updated
+
+    async def change_password(
+        self,
+        current_password: str,
+        new_password: str,
+    ) -> dict[str, Any]:
+        return await self._request_authorized_json(
+            "POST",
+            "/api/auth/change-password",
+            json_body={
+                "current_password": current_password,
+                "new_password": new_password,
+            },
+        )
 
     async def logout(self) -> None:
         session = self._token_store.load()

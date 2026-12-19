@@ -91,6 +91,7 @@ class FakeApi:
         del failed_access_token
         self.refresh_calls += 1
         if self.refresh_error is not None:
+            self.session = None
             raise self.refresh_error
         self.session = _make_session(token="acc-refreshed")
         return self.session
@@ -261,9 +262,87 @@ async def test_ws_4401_triggers_refresh_and_stops_when_revoked(tmp_path: Path) -
         cache,
         on_auth_required=auth_reasons.append,
         ws_connector=rejecting_ws,
+        allow_anonymous_fallback=False,
     )
     await controller.run()
 
     assert api.refresh_calls == 1
     assert len(auth_reasons) == 1
     assert "Revoked" in auth_reasons[0]
+
+
+async def test_anonymous_ws_subscribes_without_session(tmp_path: Path) -> None:
+    cache = LocalPriceCache(tmp_path / "cache.db")
+    api = FakeApi(_snapshot(rev=1, price_paise=84550))
+    api.session = None
+    states: list[StateUpdate] = []
+    ws = FakeWs([{"type": "connected", "mode": "viewer", "revision": 1}])
+
+    @asynccontextmanager
+    async def connector(_url: str):
+        yield ws
+
+    def on_state(update: StateUpdate) -> None:
+        states.append(update)
+        if update.state == ConnectionState.LIVE:
+            controller.stop()
+
+    controller = SyncController(
+        WidgetConfig(server_url="http://test.local", data_dir=tmp_path),
+        api,  # type: ignore[arg-type]
+        cache,
+        on_state=on_state,
+        ws_connector=connector,
+        jitter_fn=lambda d: 0.01,
+    )
+    await controller.run()
+
+    assert ws.sent[0] == {"type": "subscribe"}
+    assert any(s.state == ConnectionState.LIVE and s.transport == "ws" for s in states)
+
+
+async def test_revoked_editor_ws_falls_back_to_anonymous_live(tmp_path: Path) -> None:
+    cache = LocalPriceCache(tmp_path / "cache.db")
+    api = FakeApi(_snapshot(rev=1, price_paise=84550))
+    api.refresh_error = AuthRequiredError("Session revoked")
+    auth_reasons: list[str] = []
+    states: list[StateUpdate] = []
+    sent_handshakes: list[dict[str, Any]] = []
+
+    ws_reject = FakeWs([ConnectionClosedError(Close(4401, "revoked"), None)])
+    ws_anon = FakeWs([{"type": "connected", "mode": "viewer", "revision": 1}])
+    ws_queue = [ws_reject, ws_anon]
+
+    @asynccontextmanager
+    async def connector(_url: str):
+        ws = ws_queue.pop(0)
+        try:
+            yield ws
+        finally:
+            if ws.sent:
+                sent_handshakes.append(ws.sent[0])
+
+    def on_state(update: StateUpdate) -> None:
+        states.append(update)
+        if update.state == ConnectionState.LIVE:
+            controller.stop()
+
+    controller = SyncController(
+        WidgetConfig(server_url="http://test.local", data_dir=tmp_path),
+        api,  # type: ignore[arg-type]
+        cache,
+        on_state=on_state,
+        on_auth_required=auth_reasons.append,
+        ws_connector=connector,
+        jitter_fn=lambda d: 0.01,
+    )
+    await controller.run()
+
+    assert api.refresh_calls == 1
+    assert len(auth_reasons) == 1
+    assert "revoked" in auth_reasons[0].lower()
+    assert sent_handshakes == [
+        {"type": "auth", "token": "acc-1"},
+        {"type": "subscribe"},
+    ]
+    assert any(s.state == ConnectionState.LIVE and s.transport == "ws" for s in states)

@@ -15,6 +15,7 @@ from widget.outbox import OfflineOutbox, OutboxEntry
 from widget.platform import SettingsStore, create_auto_start_manager, create_token_store
 from widget.qt_bridge import SyncBridge
 from widget.sync_client import StateUpdate
+from widget.ui.account_dialog import AccountDialog
 from widget.ui.admin_dialogs import ConflictDialog, HistoryDialog
 from widget.ui.login_dialog import LoginDialog
 from widget.ui.pricing_window import PricingWidgetWindow
@@ -54,13 +55,17 @@ def main(argv: list[str] | None = None) -> int:
     outbox = OfflineOutbox(config.outbox_db_path)
 
     session = token_store.load()
-    if session is None:
-        dialog = LoginDialog(config, token_store)
-        if dialog.exec() != QDialog.DialogCode.Accepted or dialog.session is None:
-            return 0
-        session = dialog.session
+    if session is not None and session.role != "admin":
+        token_store.clear()
+        session = None
 
-    window = PricingWidgetWindow(settings_store, role=session.role)
+    initial_role = session.role if session is not None else "viewer"
+    initial_editor_name = session.display_name if session is not None else None
+    window = PricingWidgetWindow(
+        settings_store,
+        role=initial_role,
+        editor_name=initial_editor_name,
+    )
     window.set_catalog(cache.load_catalog())
     window.set_outbox_snapshot(outbox.snapshot())
 
@@ -70,6 +75,7 @@ def main(argv: list[str] | None = None) -> int:
         theme=window.current_settings().theme,
         auto_start=auto_start,
     )
+    tray.set_signed_in_editor(initial_editor_name)
     window.hide_to_tray_enabled = tray.available
     app.setQuitOnLastWindowClosed(not tray.available)
     app.aboutToQuit.connect(bridge.stop)
@@ -128,15 +134,41 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             active_conflict_dialog = False
 
-    def prompt_relogin(reason: str) -> None:
-        bridge.stop()
-        dialog = LoginDialog(config, token_store, notice=reason, parent=window)
+    def open_editor_login(notice: str | None = None) -> None:
+        dialog = LoginDialog(config, token_store, notice=notice, parent=window)
         if dialog.exec() == QDialog.DialogCode.Accepted and dialog.session is not None:
-            window.set_role(dialog.session.role)
+            window.set_role(dialog.session.role, editor_name=dialog.session.display_name)
+            window.set_edit_mode(True)
+            tray.set_signed_in_editor(dialog.session.display_name)
             window.set_outbox_snapshot(outbox.snapshot())
-            bridge.start()
-        else:
-            quit_app()
+            bridge.reconnect(refresh_snapshot=True)
+
+    def open_account_settings() -> None:
+        current = token_store.load()
+        if current is None or current.role != "admin":
+            open_editor_login()
+            return
+        dialog = AccountDialog(config, token_store, current, parent=window)
+        result = dialog.exec()
+        updated = token_store.load()
+        if updated is not None and updated.role == "admin":
+            window.set_role(updated.role, editor_name=updated.display_name)
+            tray.set_signed_in_editor(updated.display_name)
+        elif dialog.session_lost:
+            handle_admin_session_lost("Session expired or revoked. Editing has been locked.")
+        if result == QDialog.DialogCode.Accepted and dialog.revoked_other_sessions > 0:
+            QMessageBox.information(
+                window,
+                "Password Updated",
+                f"Password changed. Signed out {dialog.revoked_other_sessions} other "
+                "active session(s).",
+            )
+
+    def handle_admin_session_lost(reason: str) -> None:
+        window.set_role("viewer")
+        tray.set_signed_in_editor(None)
+        if window.isVisible():
+            QMessageBox.information(window, "Editing Locked", reason)
 
     def sign_out() -> None:
         snap = outbox.snapshot()
@@ -145,7 +177,7 @@ def main(argv: list[str] | None = None) -> int:
                 window,
                 "Unsynced Updates",
                 f"There are {snap.total_count} unsynced admin update(s) in the local queue.\n"
-                "Signing out will discard them. Continue?",
+                "Locking editing will discard them. Continue?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
@@ -153,7 +185,6 @@ def main(argv: list[str] | None = None) -> int:
                 return
             outbox.clear()
 
-        bridge.stop()
         client = PricingApiClient(config, token_store)
 
         async def _do_logout() -> None:
@@ -163,10 +194,10 @@ def main(argv: list[str] | None = None) -> int:
                 await client.aclose()
 
         asyncio.run(_do_logout())
-        cache.clear()
-        window.set_catalog(cache.load_catalog())
+        window.set_role("viewer")
         window.set_outbox_snapshot(outbox.snapshot())
-        prompt_relogin("You have been signed out.")
+        tray.set_signed_in_editor(None)
+        bridge.reconnect(refresh_snapshot=True)
 
     def quit_app() -> None:
         bridge.stop()
@@ -185,7 +216,7 @@ def main(argv: list[str] | None = None) -> int:
     bridge.outbox_changed.connect(window.set_outbox_snapshot)
     bridge.conflict_detected.connect(open_conflict_review)
     bridge.mutation_error.connect(open_conflict_review)
-    bridge.auth_required.connect(prompt_relogin)
+    bridge.auth_required.connect(handle_admin_session_lost)
 
     window.price_update_requested.connect(
         lambda item_id, cat_id, name, paise, ver, prev: bridge.enqueue_price_update(
@@ -245,12 +276,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     window.history_requested.connect(open_history)
     window.review_outbox_requested.connect(lambda: open_conflict_review(None))
+    window.edit_login_requested.connect(lambda: open_editor_login())
+    window.lock_editing_requested.connect(sign_out)
 
     window.always_on_top_changed.connect(tray.set_pin_checked)
     tray.toggle_requested.connect(toggle_window)
     tray.sync_requested.connect(bridge.trigger_sync)
     tray.always_on_top_toggled.connect(window.set_always_on_top)
     tray.theme_selected.connect(window.apply_theme)
+    tray.sign_in_requested.connect(lambda: open_editor_login())
+    tray.account_requested.connect(open_account_settings)
     tray.sign_out_requested.connect(sign_out)
     tray.quit_requested.connect(quit_app)
 

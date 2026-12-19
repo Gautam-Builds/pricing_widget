@@ -50,7 +50,13 @@ class _LoginWorker(QThread):
     async def _perform_login(self) -> StoredSession:
         client = PricingApiClient(self._config, self._token_store)
         try:
-            return await client.login(self._username, self._password, self._device_label)
+            session = await client.login(self._username, self._password, self._device_label)
+            if session.role != "admin":
+                await client.logout()
+                raise AuthRequiredError(
+                    "This account is view-only. Sign in with an editor account to change prices."
+                )
+            return session
         finally:
             await client.aclose()
 
@@ -72,14 +78,17 @@ class LoginDialog(QDialog):
         self._worker: _LoginWorker | None = None
         self.session: StoredSession | None = None
 
-        self.setWindowTitle("Sign in — Daily Pricing")
+        self.setWindowTitle("Sign in to Edit — Daily Pricing")
         self.setModal(True)
         self.setFixedWidth(320)
 
         root = QVBoxLayout(self)
         root.setSpacing(10)
 
-        intro = QLabel("Sign in once to view live daily pricing on this computer.")
+        intro = QLabel(
+            "Viewing prices does not require a login. Sign in with an editor account to "
+            "change prices — every update is recorded under your name."
+        )
         intro.setWordWrap(True)
         root.addWidget(intro)
 
@@ -91,7 +100,7 @@ class LoginDialog(QDialog):
 
         form = QFormLayout()
         self.username_input = QLineEdit()
-        self.username_input.setPlaceholderText("e.g. viewer1")
+        self.username_input.setPlaceholderText("e.g. rohan")
         self.password_input = QLineEdit()
         self.password_input.setEchoMode(QLineEdit.EchoMode.Password)
         self.password_input.setPlaceholderText("Password")

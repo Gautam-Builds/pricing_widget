@@ -169,10 +169,11 @@ def list_users(db_path: Path) -> list[UserSummary]:
     ]
 
 
-def add_viewer(
+def _add_user(
     db_path: Path,
     username: str,
     *,
+    role: str,
     display_name: str | None = None,
     password: str | None = None,
 ) -> AddViewerResult:
@@ -189,9 +190,9 @@ def add_viewer(
             cur = conn.execute(
                 """
                 INSERT INTO users (username, display_name, password_hash, role, is_active, created_at)
-                VALUES (?, ?, ?, 'viewer', 1, ?)
+                VALUES (?, ?, ?, ?, 1, ?)
                 """,
-                (cleaned_user, cleaned_display, pw_hash, now),
+                (cleaned_user, cleaned_display, pw_hash, role, now),
             )
         except sqlite3.IntegrityError as exc:
             raise UserManagementError(f"User '{cleaned_user}' already exists.") from exc
@@ -202,7 +203,7 @@ def add_viewer(
             id=user_id,
             username=cleaned_user,
             display_name=cleaned_display,
-            role="viewer",
+            role=role,
             is_active=True,
             active_sessions=0,
             last_login_at=None,
@@ -211,6 +212,38 @@ def add_viewer(
         password_generated=generated,
     )
 
+
+def add_viewer(
+    db_path: Path,
+    username: str,
+    *,
+    display_name: str | None = None,
+    password: str | None = None,
+) -> AddViewerResult:
+    return _add_user(
+        db_path,
+        username,
+        role="viewer",
+        display_name=display_name,
+        password=password,
+    )
+
+
+def add_editor(
+    db_path: Path,
+    username: str,
+    *,
+    display_name: str | None = None,
+    password: str | None = None,
+) -> AddViewerResult:
+    """Create a named editor (role='admin') so every price change is individually audited."""
+    return _add_user(
+        db_path,
+        username,
+        role="admin",
+        display_name=display_name,
+        password=password,
+    )
 
 def reset_password(
     db_path: Path,
@@ -366,6 +399,17 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Read password from first line of stdin.",
     )
 
+    ed_p = sub.add_parser("add-editor", help="Create a named editor account (role=admin).")
+    ed_p.add_argument("username", help="Unique login name for the editor.")
+    ed_p.add_argument("--display-name", default=None, help="Full name recorded in price history.")
+    ed_pw = ed_p.add_mutually_exclusive_group()
+    ed_pw.add_argument("--prompt", action="store_true", help="Prompt interactively for password.")
+    ed_pw.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="Read password from first line of stdin.",
+    )
+
     reset_p = sub.add_parser("reset-password", help="Reset password for any user account.")
     reset_p.add_argument("username", help="Username whose password will be reset.")
     reset_pw = reset_p.add_mutually_exclusive_group()
@@ -439,6 +483,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                 password=raw_pw,
             )
             print(f"Added viewer '{res.user.username}' ({res.user.display_name}).")
+            if res.password_generated:
+                print(f"Generated password (save now; shown only once): {res.password}")
+            return 0
+
+        if args.command == "add-editor":
+            raw_pw = _read_password_input(
+                prompt=args.prompt,
+                password_stdin=args.password_stdin,
+            )
+            res = add_editor(
+                args.db,
+                args.username,
+                display_name=args.display_name,
+                password=raw_pw,
+            )
+            print(f"Added editor '{res.user.username}' ({res.user.display_name}).")
             if res.password_generated:
                 print(f"Generated password (save now; shown only once): {res.password}")
             return 0

@@ -177,10 +177,11 @@ def generate_app_icon(output_path: Path, sizes: Sequence[int] = _ICON_SIZES) -> 
     ):
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
-    from PySide6.QtGui import QGuiApplication
+    from PySide6.QtWidgets import QApplication
 
-    if QGuiApplication.instance() is None:
-        QGuiApplication([])
+    _app = QApplication.instance()
+    if _app is None:
+        _app = QApplication([])
 
     base = QImage(256, 256, QImage.Format.Format_ARGB32)
     base.fill(Qt.GlobalColor.transparent)

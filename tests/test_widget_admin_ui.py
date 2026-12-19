@@ -277,3 +277,32 @@ def test_outbox_banner_pending_badge_and_dialogs(qtbot, tmp_path: Path) -> None:
     assert hist_dlg.table.item(0, 3).text() == "₹850.50"
     assert hist_dlg.table.item(0, 4).text() == "+₹5.00"
     window.allow_quit = True
+
+
+@pytest.mark.gui
+def test_anonymous_viewer_shows_unlock_and_swaps_to_named_editor(qtbot, tmp_path: Path) -> None:
+    window = PricingWidgetWindow(SettingsStore(tmp_path / "settings.json"), role="viewer")
+    qtbot.addWidget(window)
+    window.set_catalog(_admin_catalog())
+    window.show()
+
+    assert window.unlock_edit_btn.isVisible() is True
+    assert window.edit_toggle_btn.isVisible() is False
+
+    login_signals: list[bool] = []
+    lock_signals: list[bool] = []
+    window.edit_login_requested.connect(lambda: login_signals.append(True))
+    window.lock_editing_requested.connect(lambda: lock_signals.append(True))
+
+    qtbot.mouseClick(window.unlock_edit_btn, Qt.MouseButton.LeftButton)
+    assert login_signals == [True]
+
+    window.set_role("admin", "Rohan Mehta")
+    window.set_edit_mode(True)
+    assert window.unlock_edit_btn.isVisible() is False
+    assert window.edit_toggle_btn.isVisible() is True
+    assert window.editor_label.text() == "Editing as Rohan Mehta"
+
+    qtbot.mouseClick(window.lock_btn, Qt.MouseButton.LeftButton)
+    assert lock_signals == [True]
+    window.allow_quit = True

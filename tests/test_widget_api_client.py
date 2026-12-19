@@ -125,3 +125,41 @@ async def test_logout_clears_local_tokens_even_when_server_unreachable(tmp_path:
         await api.aclose()
 
     assert store.load() is None
+
+
+async def test_anonymous_read_works_while_writes_require_editor_login(tmp_path: Path) -> None:
+    store = LinuxFileTokenStore(tmp_path / "session.dat")
+    seen_auth_headers: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_auth_headers.append(request.headers.get("Authorization"))
+        if request.url.path == "/api/catalog":
+            return httpx.Response(
+                200,
+                json={"revision": 3, "last_price_update": None, "categories": []},
+            )
+        if request.url.path == "/api/changes":
+            return httpx.Response(
+                200,
+                json={
+                    "current_revision": 3,
+                    "last_price_update": None,
+                    "since": 0,
+                    "events": [],
+                },
+            )
+        return httpx.Response(500)
+
+    config = WidgetConfig(server_url="http://test.local", data_dir=tmp_path)
+    api = PricingApiClient(config, store, transport=httpx.MockTransport(handler))
+    try:
+        cat = await api.fetch_catalog()
+        changes = await api.fetch_changes(0)
+        assert cat["revision"] == 3
+        assert changes["current_revision"] == 3
+        assert seen_auth_headers == [None, None]
+
+        with pytest.raises(AuthRequiredError, match="sign in to edit"):
+            await api.update_item_price(1, price_paise=90000, expected_version=1)
+    finally:
+        await api.aclose()

@@ -28,6 +28,20 @@ class UserOut(BaseModel):
     role: Literal["admin", "viewer"]
 
 
+class UpdateProfileRequest(BaseModel):
+    display_name: str = Field(min_length=1, max_length=100)
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(min_length=1, max_length=256)
+    new_password: str = Field(min_length=10, max_length=256)
+
+
+class ChangePasswordResponse(BaseModel):
+    status: Literal["ok"] = "ok"
+    revoked_other_sessions: int
+
+
 class AuthenticatedUser(BaseModel):
     user: UserOut
     session_id: str

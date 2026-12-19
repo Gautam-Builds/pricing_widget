@@ -26,8 +26,8 @@ def sanitize_event_payload(payload: dict[str, object], role: str) -> dict[str, o
 @dataclass(eq=False)
 class WebSocketClient:
     websocket: WebSocket
-    session_id: str
-    user_id: int
+    session_id: str | None
+    user_id: int | None
     role: str
 
 
@@ -72,7 +72,7 @@ class ConnectionManager:
             except (WebSocketDisconnect, RuntimeError, OSError) as exc:
                 logger.debug(
                     "Dropping disconnected WebSocket client (session=%s): %s",
-                    client.session_id,
+                    client.session_id or "anonymous",
                     exc,
                 )
                 dead.append(client)
@@ -83,6 +83,8 @@ class ConnectionManager:
                     self._clients.discard(client)
 
     async def disconnect_session(self, session_id: str) -> int:
+        if not session_id:
+            return 0
         async with self._lock:
             targets = [c for c in self._clients if c.session_id == session_id]
             for target in targets:

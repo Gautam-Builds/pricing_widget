@@ -85,6 +85,7 @@ class SyncController:
         on_mutation_error: Callable[[OutboxEntry], None] | None = None,
         ws_connector: Callable[[str], Any] | None = None,
         jitter_fn: Callable[[float], float] | None = None,
+        allow_anonymous_fallback: bool = True
     ) -> None:
         self._config = config
         self._api = api
@@ -101,6 +102,10 @@ class SyncController:
         self._stop_event = asyncio.Event()
         self._wake_event = asyncio.Event()
         self._post_refresh_4401s = 0
+
+        self._allow_anonymous_fallback = allow_anonymous_fallback
+        self._reconnect_requested = False
+        self._force_snapshot = False
 
     def _emit_state(self, state: ConnectionState, transport: TransportMode, detail: str) -> None:
         if self._on_state is not None:
@@ -123,6 +128,12 @@ class SyncController:
         self._wake_event.set()
 
     def trigger_sync(self) -> None:
+        self._wake_event.set()
+
+    def reconnect(self, *, refresh_snapshot: bool = False) -> None:
+        self._reconnect_requested = True
+        if refresh_snapshot:
+            self._force_snapshot = True
         self._wake_event.set()
 
     async def _sleep_interruptible(self, seconds: float) -> None:
@@ -286,8 +297,9 @@ class SyncController:
     async def sync_once(self) -> CachedCatalog:
         """Fetch either delta changes or a full snapshot to align local cache with server."""
         local_rev = self._cache.current_revision()
-        if local_rev == 0:
+        if local_rev == 0 or self._force_snapshot:
             snapshot = await self._api.fetch_catalog()
+            self._force_snapshot = False
             return self._cache.replace_snapshot(snapshot, last_synced_at=utc_now_iso())
 
         delta = await self._api.fetch_changes(since=local_rev)
@@ -314,11 +326,11 @@ class SyncController:
 
     async def _run_ws_session(self) -> None:
         session = self._api.current_session()
-        if session is None:
-            raise AuthRequiredError("Please sign in.")
-
         async with self._ws_connector(self._config.ws_url) as ws:
-            await ws.send(json.dumps({"type": "auth", "token": session.access_token}))
+            if session is not None:
+                await ws.send(json.dumps({"type": "auth", "token": session.access_token}))
+            else:
+                await ws.send(json.dumps({"type": "subscribe"}))
             raw_welcome = await asyncio.wait_for(
                 ws.recv(),
                 timeout=self._config.ws_auth_timeout_seconds,
@@ -369,7 +381,7 @@ class SyncController:
                     if wake_task in done:
                         self._wake_event.clear()
                         wake_task = None
-                        if self._stop_event.is_set():
+                        if self._stop_event.is_set() or self._reconnect_requested:
                             break
                         self._emit_state(ConnectionState.SYNCING, "ws", "Syncing latest prices…")
                         await self.drain_outbox()
@@ -449,6 +461,7 @@ class SyncController:
         attempt = 0
 
         while not self._stop_event.is_set():
+            self._reconnect_requested = False
             self._emit_state(ConnectionState.SYNCING, "none", "Connecting to pricing server…")
             rest_failed_exc: NetworkError | ApiError | None = None
             try:
@@ -463,11 +476,19 @@ class SyncController:
                 attempt = 0
                 if self._stop_event.is_set():
                     return
+                if self._reconnect_requested:
+                    self._reconnect_requested = False
+                    continue
                 raise _WsProtocolError("WebSocket disconnected unexpectedly.")
 
             except AuthRequiredError as exc:
-                self._emit_state(ConnectionState.OFFLINE, "none", "Sign-in required")
                 self._emit_auth_required(exc.message)
+                if self._allow_anonymous_fallback and self._api.current_session() is None:
+                    attempt = 0
+                    self._reconnect_requested = False
+                    self._force_snapshot = True
+                    continue
+                self._emit_state(ConnectionState.OFFLINE, "none", "Sign-in required")
                 return
 
             except ConnectionClosed as exc:
@@ -513,8 +534,13 @@ class SyncController:
                     )
                     wait_s = min(self._config.poll_interval_seconds, self._backoff_delay(attempt))
                 except AuthRequiredError as exc:
-                    self._emit_state(ConnectionState.OFFLINE, "none", "Sign-in required")
                     self._emit_auth_required(exc.message)
+                    if self._allow_anonymous_fallback and self._api.current_session() is None:
+                        attempt = 0
+                        self._reconnect_requested = False
+                        self._force_snapshot = True
+                        continue
+                    self._emit_state(ConnectionState.OFFLINE, "none", "Sign-in required")
                     return
                 except (NetworkError, ApiError) as exc:
                     logger.debug("REST fallback failed: %s", exc)
@@ -530,20 +556,30 @@ class SyncController:
 
     async def _handle_ws_auth_rejected(self) -> bool:
         if self._post_refresh_4401s >= 1:
+            if self._allow_anonymous_fallback and self._api.current_session() is None:
+                self._emit_auth_required("Session expired or revoked. Editing has been locked.")
+                self._post_refresh_4401s = 0
+                self._force_snapshot = True
+                return True
             self._emit_state(ConnectionState.OFFLINE, "none", "Sign-in required")
             self._emit_auth_required("Session expired or revoked. Please sign in again.")
             return False
 
         self._post_refresh_4401s += 1
         session = self._api.current_session()
+        if session is None:
+            self._post_refresh_4401s = 0
+            return True
         try:
-            await self._api.refresh(
-                failed_access_token=session.access_token if session else None
-            )
+            await self._api.refresh(failed_access_token=session.access_token)
             return True
         except AuthRequiredError as exc:
-            self._emit_state(ConnectionState.OFFLINE, "none", "Sign-in required")
             self._emit_auth_required(exc.message)
+            if self._allow_anonymous_fallback and self._api.current_session() is None:
+                self._post_refresh_4401s = 0
+                self._force_snapshot = True
+                return True
+            self._emit_state(ConnectionState.OFFLINE, "none", "Sign-in required")
             return False
         except (NetworkError, ApiError):
             self._emit_state(

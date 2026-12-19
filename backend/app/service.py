@@ -38,6 +38,7 @@ from backend.app.security import (
     create_access_token,
     decode_access_token,
     generate_refresh_token,
+    hash_password,
     hash_refresh_token,
     verify_password,
     verify_password_dummy,
@@ -451,6 +452,86 @@ class PricingService:
                 "UPDATE user_sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
                 (now, session_id),
             )
+
+    def update_profile(self, user_id: int, display_name: str) -> UserOut:
+        cleaned = _clean_name(display_name, "Display name")
+        if len(cleaned) > 100:
+            raise InvalidInputError("Display name must be at most 100 characters.")
+
+        with write_transaction(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT id, username, display_name, role, is_active FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+            if row is None or int(row["is_active"]) != 1:
+                raise UnauthorizedError("Account is no longer active.", code="session_revoked")
+            conn.execute(
+                "UPDATE users SET display_name = ? WHERE id = ?",
+                (cleaned, user_id),
+            )
+
+        return UserOut(
+            id=int(row["id"]),
+            username=str(row["username"]),
+            display_name=cleaned,
+            role=str(row["role"]),  # type: ignore[arg-type]
+        )
+
+    def change_password(
+        self,
+        user_id: int,
+        session_id: str,
+        current_password: str,
+        new_password: str,
+    ) -> list[str]:
+        if len(new_password) < 10:
+            raise InvalidInputError("New password must be at least 10 characters.")
+        if len(new_password) > 256:
+            raise InvalidInputError("New password must be at most 256 characters.")
+        if new_password == current_password:
+            raise InvalidInputError("New password must differ from current password.")
+
+        now = utc_now_iso()
+        with write_transaction(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT id, password_hash, is_active FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+            if row is None or int(row["is_active"]) != 1:
+                raise UnauthorizedError("Account is no longer active.", code="session_revoked")
+
+            if not verify_password(str(row["password_hash"]), current_password):
+                raise DomainError(
+                    "Current password is incorrect.",
+                    status_code=400,
+                    code="invalid_current_password",
+                )
+
+            new_hash = hash_password(new_password)
+            conn.execute(
+                "UPDATE users SET password_hash = ? WHERE id = ?",
+                (new_hash, user_id),
+            )
+
+            other_rows = conn.execute(
+                """
+                SELECT id FROM user_sessions
+                WHERE user_id = ? AND id != ? AND revoked_at IS NULL
+                """,
+                (user_id, session_id),
+            ).fetchall()
+            revoked_ids = [str(r["id"]) for r in other_rows]
+            if revoked_ids:
+                conn.execute(
+                    """
+                    UPDATE user_sessions
+                    SET revoked_at = ?
+                    WHERE user_id = ? AND id != ? AND revoked_at IS NULL
+                    """,
+                    (now, user_id, session_id),
+                )
+
+        return revoked_ids
 
     def verify_access_token(self, token: str) -> AuthenticatedUser:
         try:
