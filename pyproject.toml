@@ -1,0 +1,62 @@
+[project]
+name = "pricing-widget"
+version = "0.1.0"
+description = "Centralised daily pricing widget and FastAPI backend"
+requires-python = ">=3.11"
+dependencies = [
+    "argon2-cffi>=25.1.0",
+    "fastapi>=0.168.3",
+    "pydantic>=2.14.4",
+    "pyjwt>=2.15.1",
+    "python-dotenv>=1.2.4",
+    "uvicorn[standard]>=0.58.0",
+]
+
+[project.optional-dependencies]
+backend = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "argon2-cffi>=23.1",
+    "PyJWT>=2.9",
+    "pydantic>=2.9",
+    "python-dotenv>=1.0",
+]
+widget = [
+    "PySide6>=6.7",
+    "httpx>=0.27",
+    "websockets>=13.0",
+    "pywin32>=308; sys_platform == 'win32'",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "httpx>=0.27",
+    "ruff>=0.8",
+]
+widget-dev = [
+    "pytest-qt>=4.4",
+]
+packaging = [
+    "pyinstaller>=6.11",
+]
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-v --strict-markers"
+markers = [
+    "gui: PySide6 widget tests (use QT_QPA_PLATFORM=offscreen on headless Linux)",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Query"]

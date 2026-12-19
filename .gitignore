@@ -1,0 +1,59 @@
+# Secrets & local environment
+.env
+.env.*
+backend/.env
+backend/.env.*
+!.env.example
+!backend/.env.example
+
+# Local database & SQLite WAL sidecar files
+data/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+
+# Python, uv & bytecode
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+*.whl
+
+# Test, coverage & lint caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Build & Windows packaging artifacts (PyInstaller / Inno Setup)
+build/
+dist/
+Output/
+*.exe
+*.msi
+# Uncomment only if you do not plan to commit a custom PyInstaller spec:
+# *.spec
+
+# OS, editor & temporary files
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.log
+*.bak
+*.tmp
+
+# Generated Windows packaging inputs
+widget/_build_config.py
+packaging/windows/app.ico
+packaging/windows/version_info.txt

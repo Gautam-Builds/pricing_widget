@@ -1,0 +1,18 @@
+just                  # List all recipes
+just sync             # uv sync --extra backend
+just check            # Run ruff check + pytest
+just test -- -k rbac  # Run a subset of tests
+just lint -- --fix    # Auto-fix Ruff issues
+just seed-sample      # Seed accounts + sample copper/CTS rates
+
+# User management
+just users list
+just users -- add-viewer viewer7 --display-name "Sales Viewer 7"
+just reset-password viewer3
+just users deactivate viewer4
+just users reactivate viewer4
+just users -- revoke-sessions --username viewer2
+
+# Run backend
+just dev              # http://127.0.0.1:8000 (auto-reload)
+just dev 0.0.0.0 8080 # Override host and port
