@@ -58,7 +58,9 @@ jobs:
     name: Build Windows Installer
     needs: check-linux
     runs-on: windows-latest
-    shell: pwsh
+    defaults:
+      run:
+        shell: pwsh
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
